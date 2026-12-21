@@ -931,8 +931,9 @@ class ExposureStore:
                     rec["amended_day"] = ev["day"]
                 elif ev["kind"] == "withdraw" and ev["day"] <= as_of:
                     rec["withdrawn_day"] = ev["day"]
-                elif ev["kind"] == "exploit" and ev["day"] <= as_of:
+                elif ev["kind"] == "exploit":
                     since = ev.get("since", ev["day"])
+                    # late flag: knowledge arrives at ev["day"], but exploitation began at since.
                     rec["exploited_day"] = since
             if rec.get("withdrawn_day") is not None and rec["withdrawn_day"] <= as_of:
                 rec["_withdrawn"] = True
@@ -1078,8 +1079,8 @@ class ExposureStore:
             "requires": rel.get("requires", []),
         }
 
-    def _exposure_dto(self, exp: dict, as_of: int | None = None, via: list[str] | None = None, known: int | None = None) -> dict:
-        adv = self.advisories[exp["advisory_id"]]
+    def _exposure_dto(self, exp: dict, as_of: int | None = None, via: list[str] | None = None, known: int | None = None, adv_state: dict | None = None) -> dict:
+        adv = adv_state if adv_state is not None else self.advisories[exp["advisory_id"]]
         d = self.highest_day if as_of is None else as_of
         if via is None:
             dep = self.deployments.get(exp["deployment_id"])
@@ -1089,6 +1090,8 @@ class ExposureStore:
                 via_map = compute_via(dep["packages"], self.releases)
                 via = via_map.get((exp["ecosystem"], exp["package"]), [])
         exploited_day = adv.get("exploited_day")
+        if adv.get("exploited_since") is not None:
+            exploited_day = adv.get("exploited_since")
         accepted_until = self._accepted_until(exp["deployment_id"], exp["advisory_id"], d, known=known)
         overdue = d > exp["fix_by"] and not (accepted_until is not None and accepted_until >= d)
         return {
@@ -3758,7 +3761,8 @@ class ExposureStore:
                 if did not in via_cache:
                     via_cache[did] = compute_via(dep_map[did]["packages"], self.releases)
                 via = via_cache[did].get((exp["ecosystem"], exp["package"]), [])
-                items.append(self._exposure_dto(exp, as_of=as_of, via=via, known=known))
+                adv_state = state.get("advisories", {}).get(exp["advisory_id"])
+                items.append(self._exposure_dto(exp, as_of=as_of, via=via, known=known, adv_state=adv_state))
             return 200, {"exposures": items, "has_more": has_more}
 
     def get_summary(self, as_of: int | None = None, known: int | None = None) -> tuple[int, dict]:
