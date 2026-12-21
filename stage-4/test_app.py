@@ -1607,7 +1607,7 @@ class ExposureStage2Tests(unittest.TestCase):
 
         # Stage-2 export of the upgraded state is self-consistent and round-trips.
         doc2 = requests.get(f"{self.base}/_test/export", timeout=5).json()
-        self.assertEqual(doc2["format"], "exposure-stage3-export-v1")
+        self.assertEqual(doc2["format"], "exposure-stage4-export-v1")
         self.assertEqual(doc2["state"]["plans"][0]["upgrades"][0]["ecosystem"], "plain")
         s2 = ServerProc(os.path.join(self.tmpdir, "db_stage2_after_s1"))
         s2.start()
@@ -2146,7 +2146,7 @@ class ExposureStage3Tests(unittest.TestCase):
         self.assertEqual(summary2["day"], 2)
         self.assertEqual(summary2["open_exposures"], 1)
         doc3 = requests.get(f"{self.base}/_test/export", timeout=5).json()
-        self.assertEqual(doc3["format"], "exposure-stage3-export-v1")
+        self.assertEqual(doc3["format"], "exposure-stage4-export-v1")
         self.assertEqual(doc3["state"]["min_as_of_day"], 2)
         fresh = ServerProc(os.path.join(self.tmpdir, "db_stage3_fresh"))
         fresh.start()

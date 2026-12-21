@@ -1930,8 +1930,8 @@ class ExposureStore:
                 "_exploited_seq": None,
             }
             advisories_by_pkg.setdefault((eco, pkg), []).append(aid)
-            orig_ranges = adv.get("original_ranges", ranges)
-            orig_severity = adv.get("original_severity", sev)
+            orig_ranges = a.get("original_ranges", ranges)
+            orig_severity = a.get("original_severity", sev)
             adv_rows.append((aid, eco, pkg, json.dumps(ranges), sev, lik, pday, eday, amended_day, withdrawn_day, json.dumps(orig_ranges), orig_severity))
 
         if not isinstance(st["exposures"], list):
