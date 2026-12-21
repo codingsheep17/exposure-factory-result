@@ -3098,48 +3098,55 @@ class ExposureStore:
                 new_pkgs_map[(eco, pkg)] = ver
 
             dep = self.deployments[did]
+            is_current_scan = dep["last_scan_day"] is None or day >= dep["last_scan_day"]
             existing_aids = [aid for (d, aid) in self.exposures.keys() if d == did]
             existing_set = set(existing_aids)
             holding_aids: set[str] = set()
             to_upsert: list[dict] = []
-            for (eco, pkg), ver in new_pkgs_map.items():
-                vo = parse_version_for(eco, ver)
-                assert vo is not None
-                for aid in self.advisories_by_pkg.get((eco, pkg), []):
-                    adv = self.advisories[aid]
-                    if version_in_ranges(vo, adv["compiled_ranges"]):
-                        holding_aids.add(aid)
-                        if (did, aid) in self.exposures:
-                            old_exp = self.exposures[(did, aid)]
-                            to_upsert.append({
-                                "deployment_id": did,
-                                "advisory_id": aid,
-                                "ecosystem": eco,
-                                "package": pkg,
-                                "version": ver,
-                                "opened_day": old_exp["opened_day"],
-                                "fix_by": old_exp["fix_by"],
-                            })
-                        else:
-                            to_upsert.append({
-                                "deployment_id": did,
-                                "advisory_id": aid,
-                                "ecosystem": eco,
-                                "package": pkg,
-                                "version": ver,
-                                "opened_day": day,
-                                "fix_by": day + fix_window(adv["severity"]),
-                            })
-            to_delete = [aid for aid in existing_set if aid not in holding_aids]
+            to_delete: list[str] = []
+            if is_current_scan:
+                for (eco, pkg), ver in new_pkgs_map.items():
+                    vo = parse_version_for(eco, ver)
+                    assert vo is not None
+                    for aid in self.advisories_by_pkg.get((eco, pkg), []):
+                        adv = self.advisories[aid]
+                        if version_in_ranges(vo, adv["compiled_ranges"]):
+                            holding_aids.add(aid)
+                            if (did, aid) in self.exposures:
+                                old_exp = self.exposures[(did, aid)]
+                                to_upsert.append({
+                                    "deployment_id": did,
+                                    "advisory_id": aid,
+                                    "ecosystem": eco,
+                                    "package": pkg,
+                                    "version": ver,
+                                    "opened_day": old_exp["opened_day"],
+                                    "fix_by": old_exp["fix_by"],
+                                })
+                            else:
+                                to_upsert.append({
+                                    "deployment_id": did,
+                                    "advisory_id": aid,
+                                    "ecosystem": eco,
+                                    "package": pkg,
+                                    "version": ver,
+                                    "opened_day": day,
+                                    "fix_by": day + fix_window(adv["severity"]),
+                                })
+                to_delete = [aid for aid in existing_set if aid not in holding_aids]
             new_highest = max(self.highest_day, day)
             updated_dep = dict(dep)
-            # effective current packages for highest_day view will be recomputed; keep latest accepted scan's packages for stored snapshot only when this is newest by day
+            # A late scan (older than last_scan_day) affects past/as_of views only; current deployment state stays on the latest scan.
             new_last = day if dep["last_scan_day"] is None else max(dep["last_scan_day"], day)
-            if dep["last_scan_day"] is None or day >= dep["last_scan_day"]:
+            if is_current_scan:
                 updated_dep["packages"] = new_pkgs_map
             updated_dep["last_scan_day"] = new_last
             dep_dto = self._deployment_dto(updated_dep)
             resp = {"deployment": dep_dto}
+            scan_packages = [
+                {"ecosystem": eco, "package": pkg, "version": ver}
+                for (eco, pkg), ver in sorted(new_pkgs_map.items())
+            ]
 
             self.conn.execute("BEGIN IMMEDIATE")
             try:
@@ -3172,56 +3179,58 @@ class ExposureStore:
                         "INSERT OR REPLACE INTO meta (k, v) VALUES ('highest_day', ?)",
                         (str(new_highest),),
                     )
-                for aid in to_delete:
-                    self._record_exposure_event_sql(day, {
-                        "deployment_id": did,
-                        "advisory_id": aid,
-                        "kind": "delete",
-                    })
-                for e in to_upsert:
-                    self._record_exposure_event_sql(day, {
-                        "deployment_id": did,
-                        "advisory_id": e["advisory_id"],
-                        "kind": "upsert",
-                        "exposure": e,
-                    })
+                if is_current_scan:
+                    for aid in to_delete:
+                        self._record_exposure_event_sql(day, {
+                            "deployment_id": did,
+                            "advisory_id": aid,
+                            "kind": "delete",
+                        })
+                    for e in to_upsert:
+                        self._record_exposure_event_sql(day, {
+                            "deployment_id": did,
+                            "advisory_id": e["advisory_id"],
+                            "kind": "upsert",
+                            "exposure": e,
+                        })
                 cur = self.conn.execute(
                     "INSERT INTO request_log (day, kind, payload_json) VALUES (?, ?, ?)",
                     (day, "scan", json.dumps({"deployment_id": did, "day": day})),
                 )
                 seq = int(cur.lastrowid)
-                self._record_scan_sql(did, day, dep_dto["packages"], seq)
+                self._record_scan_sql(did, day, scan_packages, seq)
                 self._record_idempotency_sql(caller_id, idem_key, path, body_canon, 200, resp)
                 self.conn.execute("COMMIT")
             except Exception:
                 self.conn.execute("ROLLBACK")
                 raise
 
-            if dep["last_scan_day"] is None or day >= dep["last_scan_day"]:
+            if is_current_scan:
                 dep["packages"] = new_pkgs_map
             dep["last_scan_day"] = new_last
             self.scan_history.append({
-                "deployment_id": did, "day": day, "packages": dep_dto["packages"], "seq": seq,
+                "deployment_id": did, "day": day, "packages": scan_packages, "seq": seq,
             })
             self.request_log.append({"seq": seq, "day": day, "kind": "scan", "payload": {"deployment_id": did, "day": day}})
             self._next_seq = max(self._next_seq, seq + 1)
-            for aid in to_delete:
-                self.exposures.pop((did, aid), None)
-                self.exposure_events.append({
-                    "day": day,
-                    "deployment_id": did,
-                    "advisory_id": aid,
-                    "kind": "delete",
-                })
-            for e in to_upsert:
-                self.exposures[(did, e["advisory_id"])] = e
-                self.exposure_events.append({
-                    "day": day,
-                    "deployment_id": did,
-                    "advisory_id": e["advisory_id"],
-                    "kind": "upsert",
-                    "exposure": dict(e),
-                })
+            if is_current_scan:
+                for aid in to_delete:
+                    self.exposures.pop((did, aid), None)
+                    self.exposure_events.append({
+                        "day": day,
+                        "deployment_id": did,
+                        "advisory_id": aid,
+                        "kind": "delete",
+                    })
+                for e in to_upsert:
+                    self.exposures[(did, e["advisory_id"])] = e
+                    self.exposure_events.append({
+                        "day": day,
+                        "deployment_id": did,
+                        "advisory_id": e["advisory_id"],
+                        "kind": "upsert",
+                        "exposure": dict(e),
+                    })
             self.highest_day = new_highest
             self.idempotency[(caller_id, idem_key)] = {
                 "path": path, "body_canon": body_canon,
