@@ -494,7 +494,9 @@ class ExposureStore:
                 published_day INTEGER NOT NULL,
                 exploited_day INTEGER,
                 amended_day INTEGER,
-                withdrawn_day INTEGER
+                withdrawn_day INTEGER,
+                original_ranges_json TEXT,
+                original_severity INTEGER
             );
             CREATE TABLE IF NOT EXISTS exposures (
                 deployment_id TEXT NOT NULL,
@@ -610,6 +612,13 @@ class ExposureStore:
             cols = [r["name"] for r in self.conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
             if "seq" not in cols:
                 self.conn.execute(f"ALTER TABLE {tbl} ADD COLUMN seq INTEGER")
+        adv_cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(advisories)").fetchall()]
+        if "original_ranges_json" not in adv_cols:
+            self.conn.execute("ALTER TABLE advisories ADD COLUMN original_ranges_json TEXT")
+        if "original_severity" not in adv_cols:
+            self.conn.execute("ALTER TABLE advisories ADD COLUMN original_severity INTEGER")
+        self.conn.execute("UPDATE advisories SET original_ranges_json = ranges_json WHERE original_ranges_json IS NULL")
+        self.conn.execute("UPDATE advisories SET original_severity = severity WHERE original_severity IS NULL")
 
 
 
@@ -703,10 +712,15 @@ class ExposureStore:
                 rels.sort(key=lambda x: x["order"])
 
             for r in self.conn.execute(
-                "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories"
+                "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day, original_ranges_json, original_severity FROM advisories"
             ):
                 ranges = json.loads(r["ranges_json"])
                 eco = r["ecosystem"]
+
+                orig_ranges = json.loads(r["original_ranges_json"]) if r["original_ranges_json"] else [dict(x) for x in ranges]
+                orig_severity = int(r["original_severity"]) if r["original_severity"] is not None else int(r["severity"])
+                orig_ranges = json.loads(r["original_ranges_json"]) if r["original_ranges_json"] else [dict(x) for x in ranges]
+                orig_severity = int(r["original_severity"]) if r["original_severity"] is not None else int(r["severity"])
                 adv = {
                     "advisory_id": r["advisory_id"],
                     "ecosystem": eco,
@@ -719,6 +733,8 @@ class ExposureStore:
                     "exploited_day": r["exploited_day"],
                     "amended_day": r["amended_day"],
                     "withdrawn_day": r["withdrawn_day"],
+                    "original_ranges": orig_ranges,
+                    "original_severity": orig_severity,
                     "_published_seq": None,
                     "_exploited_seq": None,
                 }
@@ -891,14 +907,14 @@ class ExposureStore:
                 continue
             # only include if publication was known
             pub = adv.get("_published_seq")
-            if not self._event_known_ok({"seq": pub if pub is not None else 10**18}, known):
-                # if no seq recorded (imported stage3), fall back to day<=known
-                if known is not None and adv["published_day"] > known:
-                    continue
+            pub_known = self._event_known_ok({"seq": pub}, known) if pub is not None else (known is None or adv["published_day"] <= known)
+            if not pub_known:
+                continue
             rec = dict(adv)
-            rec["ranges"] = [dict(r) for r in adv["ranges"]]
-            rec["severity"] = adv["severity"]
-            rec["exploited_day"] = adv.get("exploited_day")
+            rec["ranges"] = [dict(r) for r in adv.get("original_ranges", adv["ranges"])]
+            rec["severity"] = adv.get("original_severity", adv["severity"])
+            # exploited flag set at publish time (no event) is known only if publication known
+            rec["exploited_day"] = adv.get("exploited_day") if (adv.get("_exploited_seq") is None and pub_known) else None
             rec["amended_day"] = None
             rec["withdrawn_day"] = None
             # apply events in accepted order
@@ -907,13 +923,6 @@ class ExposureStore:
                     continue
                 if not self._event_known_ok(ev, known):
                     continue
-                if ev["day"] > (known if known is not None else as_of):
-                    # accepted at day ev['day']; known cutoff handled by seq
-                    pass
-                # event exists by known; apply only if its effect day <= as_of? spec: amendment from then on at moment; but by-known means request was accepted
-                # apply if event.day <= known? No: known filters by acceptance time, not effect day except effect evaluated at as_of.
-                # For state "as known at end of known", include requests accepted before first accepted request with day>known.
-                # Effect uses event day.
                 if ev["kind"] == "amend" and ev["day"] <= as_of:
                     if ev.get("ranges") is not None:
                         rec["ranges"] = [dict(r) for r in ev["ranges"]]
@@ -924,13 +933,9 @@ class ExposureStore:
                     rec["withdrawn_day"] = ev["day"]
                 elif ev["kind"] == "exploit" and ev["day"] <= as_of:
                     since = ev.get("since", ev["day"])
-                    # keep earliest? spec says becomes since
                     rec["exploited_day"] = since
-            # but if exploited was set at publish-import time and no event known
-            if adv.get("_exploited_seq") is not None and not self._event_known_ok({"seq": adv["_exploited_seq"]}, known):
-                rec["exploited_day"] = None
-            # withdrawn before publication impossible; but keep
-            rec["compiled_ranges"] = compile_ranges(rec["ranges"], rec["ecosystem"])
+            if rec.get("withdrawn_day") is not None and rec["withdrawn_day"] <= as_of:
+                rec["_withdrawn"] = True
             out[aid] = rec
         return out
 
@@ -1123,8 +1128,10 @@ class ExposureStore:
         for ev in self.advisory_events:
             if self._event_known_ok(ev, known) and ev.get("day",0) <= as_of:
                 days.add(ev["day"])
-                if ev.get("since") is not None and ev["since"] <= as_of:
-                    days.add(ev["since"])
+                if ev.get("kind") == "exploit":
+                    since = ev.get("since", ev["day"])
+                    if since <= as_of:
+                        days.add(since)
         # include release days? not needed; package versions come from scans. scans capture versions.
         cand_days = sorted(d for d in days if 0 <= d <= as_of)
         # build package state over time per deployment using scans known
@@ -1160,12 +1167,16 @@ class ExposureStore:
                 continue
             if known is not None and pub_seq is None and base["published_day"] > known:
                 continue
+            orig_ranges = base.get("original_ranges", base["ranges"])
+            orig_severity = base.get("original_severity", base["severity"])
+            # exploited flag set at publication time (no event) is known only if publication is known
+            pub_known = self._event_known_ok({"seq": pub_seq}, known) if pub_seq is not None else (known is None or base["published_day"] <= known)
             tl = [{
                 "day": base["published_day"],
-                "ranges": [dict(r) for r in base["ranges"]],
-                "severity": base["severity"],
+                "ranges": [dict(r) for r in orig_ranges],
+                "severity": orig_severity,
                 "withdrawn": False,
-                "exploited_since": base.get("exploited_day") if (base.get("_exploited_seq") is None or self._event_known_ok({"seq":base.get("_exploited_seq")}, known)) else None,
+                "exploited_since": base.get("exploited_day") if (base.get("_exploited_seq") is None and pub_known) else None,
             }]
             # apply amendment/withdraw/exploit events in accepted order
             for ev in self.advisory_events:
@@ -1919,7 +1930,9 @@ class ExposureStore:
                 "_exploited_seq": None,
             }
             advisories_by_pkg.setdefault((eco, pkg), []).append(aid)
-            adv_rows.append((aid, eco, pkg, json.dumps(ranges), sev, lik, pday, eday, amended_day, withdrawn_day))
+            orig_ranges = adv.get("original_ranges", ranges)
+            orig_severity = adv.get("original_severity", sev)
+            adv_rows.append((aid, eco, pkg, json.dumps(ranges), sev, lik, pday, eday, amended_day, withdrawn_day, json.dumps(orig_ranges), orig_severity))
 
         if not isinstance(st["exposures"], list):
             return err, None
@@ -2466,8 +2479,8 @@ class ExposureStore:
                 self.conn.executemany(
                     """
                     INSERT INTO advisories
-                        (advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day, original_ranges_json, original_severity)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     b["adv_rows"],
                 )
@@ -2783,6 +2796,8 @@ class ExposureStore:
                 "exploited_day": None,
                 "amended_day": None,
                 "withdrawn_day": None,
+                "original_ranges": [dict(r) for r in ranges],
+                "original_severity": sev,
                 "_published_seq": None,
                 "_exploited_seq": None,
             }
@@ -2792,10 +2807,10 @@ class ExposureStore:
                 self.conn.execute(
                     """
                     INSERT INTO advisories
-                        (advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+                        (advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day, original_ranges_json, original_severity)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
                     """,
-                    (aid, eco, pkg, json.dumps(ranges), sev, lik, day),
+                    (aid, eco, pkg, json.dumps(ranges), sev, lik, day, json.dumps(ranges), sev),
                 )
                 if new_exposures:
                     self.conn.executemany(
@@ -3499,15 +3514,6 @@ class ExposureStore:
             weight = self._exposure_weight(exp, day, dep_state=dep, adv_state=adv_map.get(exp["advisory_id"]), known=None)
             ranked.append((-weight, did, exp["advisory_id"], exp))
         ranked.sort(key=lambda x: (x[0], x[1], x[2]))
-        seen_candidates: set[tuple[str, str, str]] = set()
-        ranked = [
-            item for item in ranked
-            if (item[1], item[3]["ecosystem"], item[3]["package"])
-            not in seen_candidates
-            and not seen_candidates.add(
-                (item[1], item[3]["ecosystem"], item[3]["package"])
-            )
-        ]
 
         upgrades: list[dict] = []
         groups: set[tuple[str, str, tuple]] = set()
